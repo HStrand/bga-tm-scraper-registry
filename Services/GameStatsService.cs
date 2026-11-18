@@ -22,19 +22,17 @@ namespace BgaTmScraperRegistry.Services
         private readonly string _blobConnectionString;
         private readonly ILogger _logger;
 
-        public GameStatsService(string connectionString, ILogger logger)
-            : this(connectionString, null, logger)
-        {
-        }
-
         /// <param name="blobConnectionString">
-        /// When set, every upsert also writes a StatsDocument to the "stats" blob container, the
-        /// hand-off to the nightly parquet build on the VM. Null keeps the SQL-only behaviour.
+        /// Storage account of the "stats" container. Every upsert writes a StatsDocument there, the
+        /// hand-off to the nightly parquet build on the VM and the only sink for the nine large
+        /// tables (cards, starting hands, milestones, awards, parameter changes, tile locations).
         /// </param>
         public GameStatsService(string connectionString, string blobConnectionString, ILogger logger)
         {
             _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
-            _blobConnectionString = string.IsNullOrWhiteSpace(blobConnectionString) ? null : blobConnectionString;
+            if (string.IsNullOrWhiteSpace(blobConnectionString))
+                throw new ArgumentException("A blob connection string is required: the stats document is the only sink for most tables.", nameof(blobConnectionString));
+            _blobConnectionString = blobConnectionString;
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         }
 
@@ -58,6 +56,20 @@ namespace BgaTmScraperRegistry.Services
             var resolvedMap = GameLogMapResolver.ResolveMap(gameLogData, _logger);
 
             _logger.LogInformation($"Upserting GameStats for TableId {gameStats.TableId}: Generations={gameStats.Generations}, DurationMinutes={gameStats.DurationMinutes}");
+
+            // The document first: all eleven tables as one blob, folded into the parquet files by
+            // the nightly job on the VM. It is the only sink for the nine large tables, so a failure
+            // throws (the blob trigger retries) before the GameStats row in SQL can mark the game as
+            // processed. If SQL fails afterwards, the retry or backfill-missing-game-stats writes the
+            // document again; the fold keeps the latest one.
+            var document = StatsDocument.Build(
+                gameLogData, gameStats, playerStats,
+                startingHandCorporations, startingHandPreludes, startingHandCards,
+                gameMilestones, gamePlayerAwards, parameterChanges, gameCards,
+                cityLocations, greeneryLocations, resolvedMap);
+            var blobService = new BlobStorageService(_blobConnectionString, _logger);
+            var path = await blobService.UploadStatsDocumentAsync(document.BlobPath(), document.ToJson());
+            _logger.LogInformation($"Wrote stats document {path} for TableId {gameStats.TableId}");
 
             using var connection = new SqlConnection(_connectionString);
             await connection.OpenAsync();
@@ -84,41 +96,11 @@ namespace BgaTmScraperRegistry.Services
                 }
             }
 
-            // Per-table replace operations run outside the transaction. Each is idempotent
-            // (full DELETE-by-TableId then bulk INSERT), so a function retry just redoes the same replace.
-            await UpsertStartingHandCorporationsAsync(connection, startingHandCorporations);
-            await UpsertStartingHandPreludesAsync(connection, startingHandPreludes);
-            await UpsertStartingHandCardsAsync(connection, startingHandCards);
-            await UpsertGameMilestonesAsync(connection, gameMilestones);
-            await UpsertGamePlayerAwardsAsync(connection, gamePlayerAwards);
-            await UpsertParameterChangesAsync(connection, parameterChanges);
-            await UpsertGameCardsAsync(connection, gameCards);
-            await UpsertGameCityLocationsAsync(connection, cityLocations);
-            await UpsertGameGreeneryLocationsAsync(connection, greeneryLocations);
+            // The nine large tables are no longer written to SQL (since 2026-11-18): their rows live
+            // in the document above. The Upsert*Async methods for them below are uncalled and go
+            // when the tables are dropped.
 
             _logger.LogInformation($"Successfully upserted GameStats for TableId {gameStats.TableId}");
-
-            // Second sink, shadow-deployed alongside SQL: the same rows as one document in blob
-            // storage, folded into the parquet files by the nightly job on the VM. A failure here
-            // must not fail the SQL path (and so must not make the blob trigger retry).
-            if (_blobConnectionString != null)
-            {
-                var document = StatsDocument.Build(
-                    gameLogData, gameStats, playerStats,
-                    startingHandCorporations, startingHandPreludes, startingHandCards,
-                    gameMilestones, gamePlayerAwards, parameterChanges, gameCards,
-                    cityLocations, greeneryLocations, resolvedMap);
-                try
-                {
-                    var blobService = new BlobStorageService(_blobConnectionString, _logger);
-                    var path = await blobService.UploadStatsDocumentAsync(document.BlobPath(), document.ToJson());
-                    _logger.LogInformation($"Wrote stats document {path} for TableId {gameStats.TableId}");
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, $"Failed to write stats document for TableId {gameStats.TableId}; SQL upsert stands");
-                }
-            }
         }
 
         private async Task UpsertGameStatsRowAsync(SqlConnection connection, SqlTransaction transaction, GameStats gameStats)
