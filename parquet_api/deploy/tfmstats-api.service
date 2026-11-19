@@ -10,6 +10,10 @@ Environment=PARQUET_DATA_DIR=/opt/tfmstats-api/data
 ExecStart=/opt/tfmstats-api/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8001
 Restart=on-failure
 RestartSec=5
+# Hard cap for the whole process (DuckDB's own limit is 1 GB, see app/db.py). Over it the kernel
+# kills only this service and systemd restarts it, instead of the VM running out of memory.
+MemoryMax=1500M
+MemorySwapMax=0
 
 [Install]
 WantedBy=multi-user.target

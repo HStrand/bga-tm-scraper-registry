@@ -32,6 +32,7 @@ on the stats container is enough). The file is secret and gitignored.
 """
 import argparse
 import datetime as dt
+import gc
 import glob
 import json
 import os
@@ -229,12 +230,14 @@ def rebuild_by_card(con, out_dir):
     os.replace(tmp, dst)
 
 
-def open_duckdb(temp_dir):
+def open_duckdb(temp_dir, memory_limit):
+    """DuckDB spills sorts and joins to temp_dir beyond memory_limit, so a low limit costs time,
+    not correctness. The process needs a few hundred MB on top of it (measured on the VM)."""
     import duckdb
 
     os.makedirs(temp_dir, exist_ok=True)
     con = duckdb.connect()
-    con.execute("SET memory_limit='1500MB'")
+    con.execute(f"SET memory_limit='{memory_limit}'")
     con.execute("SET threads=1")
     con.execute(f"SET temp_directory='{temp_dir}'")
     con.execute("SET TimeZone='UTC'")
@@ -276,6 +279,8 @@ def main():
                     help="bootstrap instead of failing when out-dir has no watermark yet (for the cron job's first run)")
     ap.add_argument("--by-card", action="store_true", help="also rebuild gamecards_by_card.parquet when gamecards changed")
     ap.add_argument("--temp-dir", default=os.path.join(HERE, "duckdb-tmp"), help="DuckDB spill directory")
+    ap.add_argument("--memory-limit", default="800MB",
+                    help="DuckDB memory limit; the VM has 4 GB shared with the API and the scrape service")
     ap.add_argument("--keep-incoming", action="store_true", help="do not delete downloaded documents after applying them")
     ap.add_argument("--export-records", default="~/logs/runs/db-export_*.json",
                     help="run records of the SQL export (run_with_record.sh), used for the export start time")
@@ -316,10 +321,10 @@ def main():
         return
 
     per_table = collect_rows(docs)
-    con = open_duckdb(args.temp_dir)
+    con = open_duckdb(args.temp_dir, args.memory_limit)
     changed = []
     for table in TABLES:
-        keyed = per_table[table]
+        keyed = per_table.pop(table)  # released table by table: gamecards alone is 250k dicts a night
         if not keyed:
             continue
         dst = os.path.join(out_dir, f"{table}.parquet")
@@ -328,7 +333,14 @@ def main():
         n_rows, n_keys = rewrite_table(con, table, keyed, src, dst)
         log(f"{table}: replaced {n_keys} key(s) with {n_rows} row(s) in {time.time() - t0:.0f}s")
         changed.append(table)
+        del keyed
     if args.by_card and "gamecards" in changed:
+        # The sort of all of gamecards is the heavy step: start it with the documents and the
+        # rewrite's buffers gone.
+        per_table.clear()
+        con.close()
+        gc.collect()
+        con = open_duckdb(args.temp_dir, args.memory_limit)
         t0 = time.time()
         rebuild_by_card(con, out_dir)
         log(f"gamecards_by_card rebuilt in {time.time() - t0:.0f}s")
