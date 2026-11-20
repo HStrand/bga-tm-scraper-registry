@@ -839,6 +839,35 @@ namespace BgaTmScraperRegistry.Services
             return game;
         }
 
+        /// <summary>
+        /// Scraped games with drafting on that have stats, in TableId order after afterTableId.
+        /// One row per table: the perspective whose log was scraped last, which is the one the stats were built from.
+        /// Worklist of the draft-POV-rows backfill (BackfillDraftPovRowsFunction).
+        /// </summary>
+        public async Task<List<MissingStatsItem>> GetDraftGamesAfterAsync(int afterTableId, int top)
+        {
+            using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync();
+
+            const string query = @"
+                SELECT TableId, PlayerId
+                FROM (
+                    SELECT g.TableId, g.PlayerPerspective AS PlayerId,
+                           ROW_NUMBER() OVER (PARTITION BY g.TableId ORDER BY g.ScrapedAt DESC, g.Id DESC) AS rn
+                    FROM Games g
+                    INNER JOIN GameStats gs ON gs.TableId = g.TableId
+                    WHERE g.DraftOn = 1
+                      AND g.ScrapedAt IS NOT NULL
+                      AND g.TableId > @AfterTableId
+                ) x
+                WHERE rn = 1
+                ORDER BY TableId
+                OFFSET 0 ROWS FETCH NEXT @Top ROWS ONLY";
+
+            var results = await connection.QueryAsync<MissingStatsItem>(query, new { AfterTableId = afterTableId, Top = top }, commandTimeout: 300);
+            return results.ToList();
+        }
+
         public async Task<List<MissingStatsItem>> GetGamesMissingStatsAsync(int? top = null, int? playerId = null)
         {
             using var connection = new SqlConnection(_connectionString);

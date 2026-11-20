@@ -2543,12 +2543,17 @@ namespace BgaTmScraperRegistry.Services
                 }
                 lst.Add((move.MoveNumber.Value, gen, move.PlayerId));
 
-                // Treat drafted cards by any player as seen by POV (legacy behavior)
-                var gcSeen = getOrCreatePov(draftedNameAny);
-                if (!gcSeen.SeenGen.HasValue) gcSeen.SeenGen = gen;
-                if (!gcSeen.DrawnGen.HasValue) gcSeen.DrawnGen = gen;
-                if (gcSeen.DrawType == null) gcSeen.DrawType = "Draft";
-                if (gcSeen.DrawReason == null) gcSeen.DrawReason = "Draft";
+                // Only the POV player's own picks mark a POV row. An opponent's pick from a pack the
+                // POV player has not received yet (their first pick each generation in a two-player
+                // draft) is a card the POV player never held; it used to get a POV row here.
+                if (move.PlayerId == data?.PlayerPerspective)
+                {
+                    var gcSeen = getOrCreatePov(draftedNameAny);
+                    if (!gcSeen.SeenGen.HasValue) gcSeen.SeenGen = gen;
+                    if (!gcSeen.DrawnGen.HasValue) gcSeen.DrawnGen = gen;
+                    if (gcSeen.DrawType == null) gcSeen.DrawType = "Draft";
+                    if (gcSeen.DrawReason == null) gcSeen.DrawReason = "Draft";
+                }
             }
         }
 
