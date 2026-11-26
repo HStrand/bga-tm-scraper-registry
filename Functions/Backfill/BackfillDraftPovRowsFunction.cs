@@ -42,6 +42,9 @@ namespace BgaTmScraperRegistry
             int.TryParse(req.Query["afterTableId"].FirstOrDefault(), out int afterTableId);
             int top = 200;
             if (int.TryParse(req.Query["top"].FirstOrDefault(), out var topVal) && topVal > 0) top = Math.Min(topVal, 2000);
+            // dryRun=1: read and parse only, write nothing; the response lists the row count per game.
+            var dryRun = new[] { "1", "true" }.Contains(req.Query["dryRun"].FirstOrDefault()?.ToLowerInvariant());
+            var games = new List<object>();
 
             var dbService = new GameDatabaseService(sqlConnectionString, log);
             var blobService = new BlobStorageService(blobConnectionString, log);
@@ -81,6 +84,14 @@ namespace BgaTmScraperRegistry
                         continue;
                     }
 
+                    if (dryRun)
+                    {
+                        games.Add(new { item.TableId, perspective, rows = cards.Count, players = cards.Select(c => c.PlayerId).Distinct().Count() });
+                        processed++;
+                        rowsWritten += cards.Count;
+                        continue;
+                    }
+
                     sw.Restart();
                     var document = new StatsDocument
                     {
@@ -90,7 +101,11 @@ namespace BgaTmScraperRegistry
                         ScraperVersion = gameLogData.Metadata?.ScraperVersion,
                         Tables = new Dictionary<string, object> { ["gamecards"] = cards }
                     };
-                    await blobService.UploadStatsDocumentAsync(document.BlobPath(), document.ToJson());
+                    // Own blob name: a full document for the same game written the same day (an upload or
+                    // re-upload not yet folded) has the plain name and must not be overwritten by this
+                    // gamecards-only one. The fold takes every .json under the day and orders by WrittenAt.
+                    var blobPath = document.BlobPath().Replace(".json", "_cards.json");
+                    await blobService.UploadStatsDocumentAsync(blobPath, document.ToJson());
                     docMs += sw.ElapsedMilliseconds;
 
                     processed++;
@@ -107,6 +122,8 @@ namespace BgaTmScraperRegistry
             {
                 afterTableId,
                 top,
+                dryRun,
+                games,
                 candidates = worklist.Count,
                 processed,
                 rowsWritten,
