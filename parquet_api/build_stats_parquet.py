@@ -155,22 +155,34 @@ def local_docs(docs_dir):
     return [(dt.datetime.fromtimestamp(os.path.getmtime(p), dt.timezone.utc).replace(tzinfo=None), p) for p in files]
 
 
-def collect_rows(docs):
-    """Latest document wins per (table, key). Returns {table: {key: [rows]}}.
+def order_docs(docs):
+    """Paths in the order the documents are applied.
 
-    Documents are applied in the order their upsert finished: the document's WrittenAt
-    (millisecond, stamped by the Registry API after its SQL writes), falling back to the blob
-    timestamp (one-second resolution) for a document without it; ties broken by file name.
-    Two uploads of the same game within a second therefore resolve to the one that finished last.
+    That is the order their upsert finished: the document's WrittenAt (millisecond, stamped by
+    the Registry API after its SQL writes), falling back to the blob timestamp (one-second
+    resolution) for a document without it; ties broken by file name. Two uploads of the same
+    game within a second therefore resolve to the one that finished last. Each document is read
+    once here for its WrittenAt only and released, so the order costs no memory.
     """
-    loaded = []
+    keyed = []
     for modified, path in docs:
         with open(path, encoding="utf-8") as f:
-            doc = json.load(f)
-        loaded.append((parse_utc(doc.get("WrittenAt")) or modified, path, doc))
-    loaded.sort(key=lambda item: (item[0], item[1]))
+            written_at = parse_utc(json.load(f).get("WrittenAt"))
+        keyed.append((written_at or modified, path))
+    keyed.sort()
+    return [path for _, path in keyed]
+
+
+def collect_rows(paths):
+    """Latest document wins per (table, key). Returns {table: {key: [rows]}}.
+
+    `paths` is in apply order (order_docs). The rows are held as Python dicts, about 245 MB per
+    1,000 gamecards documents, which is why main() applies the documents in chunks.
+    """
     per_table = {t: {} for t in TABLES}
-    for _, _, doc in loaded:
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
         tables = doc.get("Tables") or {}
         for table, key_cols in KEYS.items():
             rows = tables.get(table) or []
@@ -281,6 +293,8 @@ def main():
     ap.add_argument("--temp-dir", default=os.path.join(HERE, "duckdb-tmp"), help="DuckDB spill directory")
     ap.add_argument("--memory-limit", default="800MB",
                     help="DuckDB memory limit; the VM has 4 GB shared with the API and the scrape service")
+    ap.add_argument("--chunk-docs", type=int, default=1500,
+                    help="documents applied per rewrite; bounds the Python memory (about 190 MB + 245 MB per 1,000)")
     ap.add_argument("--keep-incoming", action="store_true", help="do not delete downloaded documents after applying them")
     ap.add_argument("--export-records", default="~/logs/runs/db-export_*.json",
                     help="run records of the SQL export (run_with_record.sh), used for the export start time")
@@ -320,24 +334,35 @@ def main():
             write_watermark(out_dir, until, 0)
         return
 
-    per_table = collect_rows(docs)
+    # Applied in chunks, in apply order: the row dicts of one chunk are all that is held in
+    # memory, however many documents are waiting (a backfill writes tens of thousands a day).
+    # A later chunk replaces the keys an earlier one wrote, so the result is that of one pass.
+    # The watermark moves only at the end; a run killed part-way is simply repeated.
+    ordered = order_docs(docs)
+    chunks = [ordered[i:i + args.chunk_docs] for i in range(0, len(ordered), args.chunk_docs)]
     con = open_duckdb(args.temp_dir, args.memory_limit)
     changed = []
-    for table in TABLES:
-        keyed = per_table.pop(table)  # released table by table: gamecards alone is 250k dicts a night
-        if not keyed:
-            continue
-        dst = os.path.join(out_dir, f"{table}.parquet")
-        src = dst if os.path.exists(dst) else os.path.join(args.data_dir, f"{table}.parquet")
-        t0 = time.time()
-        n_rows, n_keys = rewrite_table(con, table, keyed, src, dst)
-        log(f"{table}: replaced {n_keys} key(s) with {n_rows} row(s) in {time.time() - t0:.0f}s")
-        changed.append(table)
-        del keyed
+    for number, chunk in enumerate(chunks, 1):
+        if len(chunks) > 1:
+            log(f"chunk {number}/{len(chunks)}: {len(chunk)} document(s)")
+        per_table = collect_rows(chunk)
+        for table in TABLES:
+            keyed = per_table.pop(table)  # released table by table: gamecards is 250 rows a document
+            if not keyed:
+                continue
+            dst = os.path.join(out_dir, f"{table}.parquet")
+            src = dst if os.path.exists(dst) else os.path.join(args.data_dir, f"{table}.parquet")
+            t0 = time.time()
+            n_rows, n_keys = rewrite_table(con, table, keyed, src, dst)
+            log(f"{table}: replaced {n_keys} key(s) with {n_rows} row(s) in {time.time() - t0:.0f}s")
+            if table not in changed:
+                changed.append(table)
+            del keyed
+        del per_table
+        gc.collect()
     if args.by_card and "gamecards" in changed:
         # The sort of all of gamecards is the heavy step: start it with the documents and the
         # rewrite's buffers gone.
-        per_table.clear()
         con.close()
         gc.collect()
         con = open_duckdb(args.temp_dir, args.memory_limit)
