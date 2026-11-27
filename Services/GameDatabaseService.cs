@@ -868,6 +868,31 @@ namespace BgaTmScraperRegistry.Services
             return results.ToList();
         }
 
+        /// <summary>
+        /// For each of the given tables, the perspective whose log was scraped last (the one the
+        /// stats were built from). Worklist lookup of BackfillAwardNamesFunction.
+        /// </summary>
+        public async Task<List<MissingStatsItem>> GetLastScrapedPerspectivesAsync(IEnumerable<int> tableIds)
+        {
+            using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync();
+
+            const string query = @"
+                SELECT TableId, PlayerId
+                FROM (
+                    SELECT g.TableId, g.PlayerPerspective AS PlayerId,
+                           ROW_NUMBER() OVER (PARTITION BY g.TableId ORDER BY g.ScrapedAt DESC, g.Id DESC) AS rn
+                    FROM Games g
+                    WHERE g.ScrapedAt IS NOT NULL
+                      AND g.TableId IN @TableIds
+                ) x
+                WHERE rn = 1
+                ORDER BY TableId";
+
+            var results = await connection.QueryAsync<MissingStatsItem>(query, new { TableIds = tableIds.Distinct().ToList() }, commandTimeout: 120);
+            return results.ToList();
+        }
+
         public async Task<List<MissingStatsItem>> GetGamesMissingStatsAsync(int? top = null, int? playerId = null)
         {
             using var connection = new SqlConnection(_connectionString);

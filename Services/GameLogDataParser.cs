@@ -456,8 +456,9 @@ namespace BgaTmScraperRegistry.Services
             var vpAwardNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var pv in finalPlayerVp)
             {
-                var detailsAwards = pv.Value?.Details?.Awards;
-                if (detailsAwards == null) continue;
+                // The breakdown's names may be translated (see AwardNameNormalizer); the funding
+                // record above is English.
+                var detailsAwards = AwardNameNormalizer.NormalizeKeys(pv.Value?.Details?.Awards);
                 foreach (var name in detailsAwards.Keys)
                 {
                     if (!string.IsNullOrWhiteSpace(name))
@@ -509,9 +510,9 @@ namespace BgaTmScraperRegistry.Services
                 }
 
                 var playerVp = playerEntry.Value;
-                var awardDetails = playerVp?.Details?.Awards; // Dictionary<string, AwardVictoryPoints>
+                var awardDetails = AwardNameNormalizer.NormalizeKeys(playerVp?.Details?.Awards); // by English name
 
-                if (awardDetails == null || awardDetails.Count == 0)
+                if (awardDetails.Count == 0)
                 {
                     continue;
                 }
