@@ -137,6 +137,16 @@ namespace BgaTmScraperRegistry.Services
             return dataTable;
         }
 
+        public async Task<Player> GetPlayerAsync(int playerId)
+        {
+            using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync();
+
+            return await connection.QuerySingleOrDefaultAsync<Player>(
+                "SELECT PlayerId, Name, Country, Elo, UpdatedAt FROM Players WHERE PlayerId = @playerId",
+                new { playerId });
+        }
+
         public async Task<int?> GetNextPlayerToIndexAsync()
         {
             using var connection = new SqlConnection(_connectionString);
