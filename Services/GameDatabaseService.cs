@@ -684,6 +684,82 @@ namespace BgaTmScraperRegistry.Services
             return gameList;
         }
 
+        /// <summary>
+        /// Read-only: the games registered under a player's perspective that still need a replay scrape,
+        /// newest first, in the shape of a replay assignment. Unlike an assignment nothing is marked as
+        /// assigned. A table whose log is already stored under another perspective is left out.
+        /// </summary>
+        public async Task<List<GameAssignmentDetails>> GetUnscrapedGamesByPlayerAsync(int playerId)
+        {
+            using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync();
+
+            var sql = @"
+                SELECT
+                    g.TableId,
+                    g.PlayerPerspective,
+                    g.VersionId,
+                    g.GameMode,
+                    g.ParsedDateTime AS PlayedAt,
+                    g.Map,
+                    g.PreludeOn,
+                    g.ColoniesOn,
+                    g.CorporateEraOn,
+                    g.DraftOn,
+                    g.BeginnersCorporationsOn,
+                    g.GameSpeed,
+                    p.Name AS PlayerName
+                FROM Games g
+                LEFT JOIN Players p ON p.PlayerId = g.PlayerPerspective
+                WHERE g.PlayerPerspective = @playerId
+                  AND g.ScrapedAt IS NULL
+                  AND (g.ReplayDeleted IS NULL OR g.ReplayDeleted = 0)
+                  AND NOT EXISTS (SELECT 1 FROM Games o WHERE o.TableId = g.TableId AND o.ScrapedAt IS NOT NULL)
+                ORDER BY g.TableId DESC;
+
+                SELECT
+                    gp.TableId,
+                    gp.PlayerId,
+                    gp.PlayerName,
+                    gp.Elo,
+                    gp.EloChange,
+                    gp.ArenaPoints,
+                    gp.ArenaPointsChange,
+                    gp.Position
+                FROM GamePlayers_Canonical gp
+                WHERE EXISTS (SELECT 1 FROM Games g
+                              WHERE g.TableId = gp.TableId AND g.PlayerPerspective = @playerId AND g.ScrapedAt IS NULL)
+                ORDER BY gp.TableId, gp.Position;";
+
+            using var multi = await connection.QueryMultipleAsync(sql, new { playerId }, commandTimeout: 120);
+
+            var games = (await multi.ReadAsync<GameAssignmentDetails>()).ToList();
+            var playersByGame = (await multi.ReadAsync<GamePlayerInfoWithKeys>())
+                .GroupBy(p => p.TableId)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.Select(p => new GamePlayerInfo
+                    {
+                        PlayerId = p.PlayerId,
+                        PlayerName = p.PlayerName,
+                        Elo = p.Elo,
+                        EloChange = p.EloChange ?? 0,
+                        ArenaPoints = p.ArenaPoints,
+                        ArenaPointsChange = p.ArenaPointsChange,
+                        Position = p.Position
+                    }).ToList());
+
+            foreach (var game in games)
+            {
+                if (playersByGame.TryGetValue(game.TableId, out var players))
+                {
+                    game.Players = players;
+                }
+            }
+
+            return games;
+        }
+
         public async Task<string> GetPlayerNameAsync(int playerId)
         {
             using var connection = new SqlConnection(_connectionString);
