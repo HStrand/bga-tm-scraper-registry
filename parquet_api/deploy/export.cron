@@ -12,3 +12,9 @@
 # default DuckDB limit of 800 MB): over the cap the kernel kills the job at once. Uncapped, the run of
 # 2026-11-19 exhausted the VM's memory and took the API down for five hours.
 30 5 * * * sudo systemd-run --scope --quiet -p MemoryMax=1500M -p MemorySwapMax=0 sudo -u azureuser -H /home/azureuser/bin/run_with_record.sh stats-fold -- bash -c 'cd /opt/tfmstats-api && /opt/tfmstats-api/venv/bin/python /opt/tfmstats-api/build_stats_parquet.py --by-card'
+# Weekly archive of every game log, Sundays 14:00 UTC: one zip streamed to the archives container as
+# tfmstats-game-logs-<date>.zip, which the Registry API's game-logs-archive links to (the home page's dataset
+# download). About two hours on one core (CPUQuota, lowest priority), nothing on disk; memory climbs to about
+# 720 MB at 315,000 games, hence the 1 GB cap (600 MB killed the first full run). The percent sign must stay
+# escaped: cron turns a bare one into a newline. Previous crontab: ~/crontab.before-games-archive-2026-12-08.
+0 14 * * 0 sudo systemd-run --scope --quiet -p MemoryMax=1000M -p MemorySwapMax=0 -p CPUQuota=100\% sudo -u azureuser -H nice -n 19 /home/azureuser/bin/run_with_record.sh games-archive -- bash -c 'cd /opt/tfmstats-api && /opt/tfmstats-api/venv/bin/python /opt/tfmstats-api/build_games_archive.py --progress-every 10000'
