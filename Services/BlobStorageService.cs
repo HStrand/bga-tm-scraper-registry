@@ -5,6 +5,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
+using Azure.Storage.Sas;
 using Microsoft.Extensions.Logging;
 
 namespace BgaTmScraperRegistry.Services
@@ -14,6 +15,7 @@ namespace BgaTmScraperRegistry.Services
         private readonly BlobServiceClient _blobServiceClient;
         private readonly ILogger _logger;
         private const string ContainerName = "games";
+        private const string GameLogsArchivePrefix = "tfmstats-game-logs-";
 
         public BlobStorageService(string connectionString, ILogger logger)
         {
@@ -228,6 +230,71 @@ namespace BgaTmScraperRegistry.Services
             }
         }
 
+        /// <summary>
+        /// The newest weekly archive of all game logs (parquet_api/build_games_archive.py writes them as
+        /// tfmstats-game-logs-{date}.zip) with a read-only link to it that expires after linkLifetime.
+        /// The archive is far too large to pass through a function, so callers download it from storage.
+        /// Null when there is none.
+        /// </summary>
+        public async Task<GameLogsArchive> GetLatestGameLogsArchiveAsync(TimeSpan linkLifetime)
+        {
+            const string archiveContainerName = "archives";
+            var containerClient = _blobServiceClient.GetBlobContainerClient(archiveContainerName);
+
+            BlobItem latest = null;
+            await foreach (var blobItem in containerClient.GetBlobsAsync(prefix: GameLogsArchivePrefix))
+            {
+                if (!blobItem.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                // The date in the name sorts as text
+                if (latest == null || string.CompareOrdinal(blobItem.Name, latest.Name) > 0)
+                {
+                    latest = blobItem;
+                }
+            }
+
+            if (latest == null)
+            {
+                return null;
+            }
+
+            var expiresAt = DateTimeOffset.UtcNow.Add(linkLifetime);
+            var sasBuilder = new BlobSasBuilder
+            {
+                BlobContainerName = archiveContainerName,
+                BlobName = latest.Name,
+                Resource = "b",
+                ExpiresOn = expiresAt,
+                Protocol = SasProtocol.Https,
+                ContentType = "application/zip",
+                ContentDisposition = $"attachment; filename=\"{latest.Name}\""
+            };
+            sasBuilder.SetPermissions(BlobSasPermissions.Read);
+
+            return new GameLogsArchive
+            {
+                FileName = latest.Name,
+                SizeInBytes = latest.Properties.ContentLength ?? 0,
+                CreatedAt = ArchiveDate(latest.Name) ?? latest.Properties.LastModified,
+                DownloadUrl = containerClient.GetBlobClient(latest.Name).GenerateSasUri(sasBuilder).ToString(),
+                ExpiresAt = expiresAt
+            };
+        }
+
+        // The day the build started, from the name: logs stored later are not in the archive. The
+        // blob's own timestamp is later (the build takes hours) and changes if the blob is copied.
+        private static DateTimeOffset? ArchiveDate(string fileName)
+        {
+            var datePart = fileName.Substring(GameLogsArchivePrefix.Length).Split('.')[0];
+            return DateTimeOffset.TryParseExact(datePart, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out var date)
+                ? date
+                : (DateTimeOffset?)null;
+        }
+
         public async Task<string> GetLatestZipArchiveAsync()
         {
             try
@@ -310,5 +377,14 @@ namespace BgaTmScraperRegistry.Services
                 throw;
             }
         }
+    }
+
+    public class GameLogsArchive
+    {
+        public string FileName { get; set; }
+        public long SizeInBytes { get; set; }
+        public DateTimeOffset? CreatedAt { get; set; }
+        public string DownloadUrl { get; set; }
+        public DateTimeOffset ExpiresAt { get; set; }
     }
 }

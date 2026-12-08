@@ -17,8 +17,9 @@ A full build reads every log again (about two hours for 314,000 games on one cor
 VM, 13 GB written), so a log replaced by a re-scrape is picked up without any bookkeeping.
 
 Usage:
-    python build_games_archive.py                    # game-logs-archive-<utc time>.zip, the
-                                                     # name the Registry API serves as latest
+    python build_games_archive.py                    # tfmstats-game-logs-<utc date>.zip; the
+                                                     # Registry API (game-logs-archive) links to
+                                                     # the newest file of that name
     python build_games_archive.py --dest-blob test/sample.zip --limit 200
 """
 
@@ -131,7 +132,7 @@ def in_order(pool, items, fetch, window):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dest-blob", default=None,
-                    help="name of the zip in the archives container (default game-logs-archive-<utc time>.zip)")
+                    help="name of the zip in the archives container (default tfmstats-game-logs-<utc date>.zip)")
     ap.add_argument("--prefix", default=None, help="only blobs whose name starts with this")
     ap.add_argument("--limit", type=int, default=None, help="stop after this many games (for a test)")
     ap.add_argument("--level", type=int, default=6, help="deflate level 1-9 (default 6)")
@@ -141,7 +142,7 @@ def main():
     args = ap.parse_args()
 
     if not args.dest_blob:
-        args.dest_blob = time.strftime("game-logs-archive-%Y-%m-%d-%H%M%S.zip", time.gmtime())
+        args.dest_blob = time.strftime("tfmstats-game-logs-%Y-%m-%d.zip", time.gmtime())
     source, dest = blob_clients(args.dest_blob)
 
     def blobs():

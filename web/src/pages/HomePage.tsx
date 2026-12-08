@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api } from "@/lib/api";
+import { archiveSummary, getGameLogsArchive, GameLogsArchive, humanBytes } from "@/lib/gameLogsArchive";
 import { getGlobalStatistics, GlobalStatistics } from "@/lib/stats";
 import { Users, Database, Download, Gauge, LineChart, TreePine, Building, Trophy, Target, Activity } from "lucide-react";
 
@@ -56,35 +56,15 @@ function BigStat({
   );
 }
 
-type ZipInfo = {
-  fileName: string;
-  sizeInBytes: number;
-  sizeFormatted: string;
-} | null;
-
-function humanBytes(n: number | undefined) {
-  if (!n || n <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let i = 0;
-  let num = n;
-  while (num >= 1024 && i < units.length - 1) {
-    num /= 1024;
-    i++;
-  }
-  return `${num.toFixed(1)} ${units[i]}`;
-}
-
 export default function HomePage() {
   const [stats, setStats] = useState<GlobalStatistics | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [zipInfo, setZipInfo] = useState<ZipInfo>(null);
-  const [zipInfoLoading, setZipInfoLoading] = useState(false);
+  const [archive, setArchive] = useState<GameLogsArchive | null>(null);
+  const [archiveLoading, setArchiveLoading] = useState(false);
 
   const [downloading, setDownloading] = useState(false);
-  const [downloadProgress, setDownloadProgress] = useState<number | null>(null); // 0..1 or null
-  const [downloadText, setDownloadText] = useState<string>("");
 
   const [toast, setToast] = useState<string | null>(null);
 
@@ -109,25 +89,18 @@ export default function HomePage() {
     };
   }, []);
 
-  // Fetch latest zip size & name
+  // Fetch the latest archive's name, size and build date
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        setZipInfoLoading(true);
-        const res = await api.get("/api/GetLatestZipSize");
-        const raw = res.data || {};
-        if (!cancelled && raw.success) {
-          setZipInfo({
-            fileName: raw.fileName,
-            sizeInBytes: raw.sizeInBytes ?? 0,
-            sizeFormatted: raw.sizeFormatted ?? humanBytes(raw.sizeInBytes),
-          });
-        }
+        setArchiveLoading(true);
+        const latest = await getGameLogsArchive();
+        if (!cancelled) setArchive(latest);
       } catch (e) {
-        console.warn("Could not fetch latest zip size", e);
+        console.warn("Could not fetch latest archive info", e);
       } finally {
-        if (!cancelled) setZipInfoLoading(false);
+        if (!cancelled) setArchiveLoading(false);
       }
     })();
     return () => {
@@ -152,57 +125,22 @@ export default function HomePage() {
   const citiesAnim = useCountUp(stats?.totalNumberOfCities ?? 0);
   const awardsAnim = useCountUp(stats?.totalNumberOfAwards ?? 0);
   const milestonesAnim = useCountUp(stats?.totalNumberOfMilestones ?? 0);
+  // The archive is over 13 GB: the browser downloads it straight from storage. The link is only
+  // valid for a day, so ask for a fresh one on every click rather than reuse the one from page load.
   const handleDownload = async () => {
     try {
       setDownloading(true);
-      setDownloadProgress(null);
-      setDownloadText("Contacting server…");
-
-      const totalBytes = zipInfo?.sizeInBytes ?? 0;
-
-      const res = await api.get("/api/DownloadLatestZip", {
-        responseType: "blob",
-        onDownloadProgress: (evt) => {
-          // evt.total may be 0 depending on server/browser; fallback to known size
-          const loaded = evt.loaded ?? 0;
-          const total = evt.total && evt.total > 0 ? evt.total : totalBytes;
-          if (total > 0) {
-            const pct = Math.min(1, loaded / total);
-            setDownloadProgress(pct);
-            setDownloadText(`${humanBytes(loaded)} / ${humanBytes(total)}`);
-          } else {
-            // Indeterminate
-            setDownloadProgress(null);
-            setDownloadText("Downloading…");
-          }
-        },
-      });
-
-      // Try to extract filename from Content-Disposition
-      let filename = zipInfo?.fileName || "bga-tm-dataset.zip";
-      const cd = res.headers["content-disposition"];
-      if (cd) {
-        const match = /filename="?([^"]+)"?/i.exec(cd);
-        if (match?.[1]) filename = match[1];
+      const latest = await getGameLogsArchive();
+      if (!latest) {
+        showToast("The dataset archive is not available right now. Please try again later.", 5000);
+        return;
       }
-
-      const url = URL.createObjectURL(res.data);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-
-      showToast(`Download started: ${filename}`);
-      setDownloadText("");
-      setDownloadProgress(null);
+      setArchive(latest);
+      window.location.assign(latest.downloadUrl);
+      showToast(`Download started: ${latest.fileName} (${humanBytes(latest.sizeInBytes)}). Your browser shows the progress.`, 6000);
     } catch (e) {
       console.error("Download failed", e);
-      setDownloadText("");
-      setDownloadProgress(null);
-      showToast("Failed to download dataset. Please try again.", 5000);
+      showToast("Failed to start the download. Please try again.", 5000);
     } finally {
       setDownloading(false);
     }
@@ -281,43 +219,17 @@ export default function HomePage() {
                 ) : (
                   <Download className="w-4 h-4" />
                 )}
-                {downloading ? "Downloading archive…" : "Download Full Dataset (.zip)"}
+                {downloading ? "Starting download…" : "Download Full Dataset (.zip)"}
               </button>
               <div className="text-xs text-slate-600 dark:text-slate-400">
-                {zipInfoLoading
+                {archiveLoading
                   ? "Fetching latest archive info…"
-                  : zipInfo
-                  ? `Latest: ${zipInfo.fileName} • ${zipInfo.sizeFormatted}`
+                  : archive
+                  ? archiveSummary(archive)
                   : "Latest archive info unavailable"}
               </div>
             </div>
 
-            {/* Progress display */}
-            {downloading && (
-              <div className="w-full sm:w-auto sm:min-w-[320px]">
-                <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>Download progress</span>
-                  <span>
-                    {downloadProgress != null
-                      ? `${Math.round(downloadProgress * 100)}%`
-                      : downloadText || "Starting…"}
-                  </span>
-                </div>
-                <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
-                  {downloadProgress != null ? (
-                    <div
-                      className="h-full bg-gradient-to-r from-amber-500 to-rose-500 transition-[width] duration-150"
-                      style={{ width: `${Math.round(downloadProgress * 100)}%` }}
-                    />
-                  ) : (
-                    <div className="h-full w-1/3 bg-gradient-to-r from-amber-500 to-rose-500 animate-[pulse_1.2s_ease-in-out_infinite]" />
-                  )}
-                </div>
-                {downloadText && (
-                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">{downloadText}</div>
-                )}
-              </div>
-            )}
           </div>
         </div>
       </section>
